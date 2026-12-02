@@ -6,6 +6,7 @@ Microservice de gestion des comptes bancaires du projet **ebank-agentic-microser
 
 `ebank-service` gère les comptes bancaires : il les stocke et les expose via une API REST.
 Chaque compte appartient à un client géré par `customer-service`. Conformément au principe **Database per Service**, `ebank-service` ne stocke que l'identifiant du client (`customerId`) et n'accède jamais à la base de `customer-service`.
+Les informations du client sont obtenues en interrogeant l'API de `customer-service` avec **OpenFeign**.
 
 ## Caractéristiques
 
@@ -14,7 +15,9 @@ Chaque compte appartient à un client géré par `customer-service`. Conforméme
 | Port | `8057` |
 | Java | 21 |
 | Spring Boot | 3.5.10 |
+| Spring Cloud | 2025.0.3 |
 | Base de données | H2 en mémoire |
+| Service appelé | `customer-service` (propriété `customer-service.url`, par défaut `http://localhost:8056`) |
 | Documentation de l'API | http://localhost:8057/swagger-ui.html |
 | Description OpenAPI (JSON) | http://localhost:8057/v3/api-docs |
 
@@ -24,16 +27,19 @@ Le service suit une architecture en couches, où chaque couche n'appelle que la 
 
 ```text
 Requête HTTP → Controller → Service → Repository → H2
+                               └────→ CustomerRestClient (Feign) → customer-service
 ```
 
 | Package | Contenu | Rôle |
 |---|---|---|
 | `entity` | `BankAccount`, `AccountType` | Entité JPA et type de compte |
+| `model` | `Customer` | DTO d'un client reçu de `customer-service` (pas une entité) |
 | `repository` | `BankAccountRepository` | Accès aux données (Spring Data JPA) |
-| `service` | `BankAccountService` | Logique métier |
+| `client` | `CustomerRestClient` | Client OpenFeign vers `customer-service` |
+| `service` | `BankAccountService` | Logique métier, dont l'ajout du client à chaque compte |
 | `controller` | `BankAccountRestController` | Endpoints REST |
 | `exception` | `BankAccountNotFoundException`, `GlobalExceptionHandler` | Erreurs métier et traduction en codes HTTP |
-| `config` | `DataInitializer` | Données initiales au démarrage |
+| `config` | `DataInitializer`, `FeignConfig` | Données initiales au démarrage et activation des clients Feign |
 
 ## Modèle de données
 
@@ -44,7 +50,12 @@ Requête HTTP → Controller → Service → Repository → H2
   "balance": 15000.00,
   "currency": "MAD",
   "accountType": "CURRENT_ACCOUNT",
-  "customerId": 1
+  "customerId": 1,
+  "customer": {
+    "id": 1,
+    "name": "Taoufik",
+    "email": "taoufik@gmail.com"
+  }
 }
 ```
 
@@ -58,13 +69,14 @@ Requête HTTP → Controller → Service → Repository → H2
 | `currency` | `String` | Code de devise, par exemple `MAD`. |
 | `accountType` | `AccountType` (enum) | Valeurs restreintes et vérifiées par le compilateur : `CURRENT_ACCOUNT`, `SAVING_ACCOUNT`. Stocké en texte (`@Enumerated(EnumType.STRING)`), ce qui reste stable si l'ordre des valeurs change. |
 | `customerId` | `Long` | Simple identifiant du client, sans relation JPA : les clients vivent dans la base de `customer-service`. |
+| `customer` | `Customer` (DTO) | Rempli à chaque lecture par un appel Feign à `customer-service`. Annoté `@Transient` : il n'est pas stocké en base. Le DTO est propre à `ebank-service`, pour ne pas dépendre du code de `customer-service`. |
 
 ## Endpoints
 
 | Méthode | URL | Réponse |
 |---|---|---|
-| `GET` | `/accounts` | **200** : liste des comptes (`[]` si aucun compte) |
-| `GET` | `/accounts/{id}` | **200** : le compte demandé |
+| `GET` | `/accounts` | **200** : liste des comptes avec leurs clients (`[]` si aucun compte) |
+| `GET` | `/accounts/{id}` | **200** : le compte demandé, avec son client |
 | `GET` | `/accounts/{id}` | **404** : `Compte introuvable : {id}` si le compte n'existe pas |
 
 ### Gestion des erreurs
@@ -74,6 +86,8 @@ Un compte introuvable est une **erreur métier**, pas une panne du serveur :
 1. le service lève une `BankAccountNotFoundException`, qui conserve l'identifiant demandé ;
 2. le `GlobalExceptionHandler` (`@RestControllerAdvice`) l'intercepte ;
 3. il renvoie une réponse **404** avec le message de l'exception.
+
+Dans ce cas, `customer-service` n'est pas contacté.
 
 ## Données initiales
 
@@ -86,16 +100,17 @@ La classe `DataInitializer` insère quatre comptes au démarrage, rattachés aux
 | 2 | Tarik | `CURRENT_ACCOUNT` | 8 000,00 |
 | 3 | Sara | `CURRENT_ACCOUNT` | 22 000,00 |
 
-Comme pour `customer-service`, l'initialisation est placée dans une classe `@Configuration` séparée, afin de ne pas être chargée par les tests `@WebMvcTest`.
+Comme pour `customer-service`, l'initialisation est placée dans une classe `@Configuration` séparée, afin de ne pas être chargée par les tests `@WebMvcTest`. Pour la même raison, `@EnableFeignClients` est déclaré dans `FeignConfig`, et non dans la classe principale.
 
 **Les identifiants changent à chaque redémarrage :** la base H2 est vidée, puis les comptes sont recréés avec de nouveaux UUID aléatoires. Les tests Postman enchaînent donc les requêtes : la liste des comptes enregistre l'identifiant du premier compte dans une variable de collection (`accountId`), réutilisée par la requête suivante.
 
 ## Lancer le service
 
-Depuis la racine du projet :
+`customer-service` doit être démarré pour que les comptes contiennent les informations de leurs clients. Depuis la racine du projet :
 
 ```bash
 ./mvnw clean package
+java -jar customer-service/target/customer-service-0.0.1-SNAPSHOT.jar
 java -jar ebank-service/target/ebank-service-0.0.1-SNAPSHOT.jar
 ```
 
@@ -112,7 +127,7 @@ Le service est ensuite disponible sur http://localhost:8057.
 | Classe de test | Type | Ce qu'elle vérifie |
 |---|---|---|
 | `BankAccountRepositoryTest` | Intégration (`@DataJpaTest`) | Le mapping JPA : génération de l'UUID, stockage de l'enum en texte, précision du solde. Le cache de premier niveau est vidé (`flush()` puis `clear()`) pour forcer une vraie relecture en base. |
-| `BankAccountServiceTest` | Unitaire (Mockito) | La logique métier, dont la levée de `BankAccountNotFoundException` avec l'identifiant demandé |
+| `BankAccountServiceTest` | Unitaire (Mockito) | La logique métier avec un client Feign simulé : chaque compte reçoit son client, `customer-service` n'est pas appelé pour un compte introuvable, et `BankAccountNotFoundException` porte l'identifiant demandé |
 | `BankAccountRestControllerTest` | Tranche web (`@WebMvcTest`) | Les URL, les codes HTTP, le JSON renvoyé et la réponse 404 |
 | `EbankServiceApplicationTests` | Intégration (`@SpringBootTest`) | Le démarrage complet du contexte Spring |
 
@@ -122,30 +137,36 @@ Le service est ensuite disponible sur http://localhost:8057.
 
 Liste des comptes (200) :
 
-![Swagger : liste des comptes](doc/captures/swagger-get-accounts-200.png)
+[![Swagger : liste des comptes](doc/captures/swagger-get-accounts-200.png)](doc/captures/swagger-get-accounts-200.png)
 
 Compte introuvable (404) :
 
-![Swagger : compte introuvable](doc/captures/swagger-get-account-404.png)
+[![Swagger : compte introuvable](doc/captures/swagger-get-account-404.png)](doc/captures/swagger-get-account-404.png)
 
 #### Postman
 
 Liste des comptes (200) :
 
-![Postman : liste des comptes](doc/captures/postman-get-accounts-200.png)
+[![Postman : liste des comptes](doc/captures/postman-get-accounts-200.png)](doc/captures/postman-get-accounts-200.png)
+
+Liste des comptes avec leurs clients, obtenus auprès de `customer-service` (200) :
+
+[![Postman : liste des comptes avec leurs clients](doc/captures/postman-get-accounts-with-customers-200.png)](doc/captures/postman-get-accounts-with-customers-200.png)
 
 Compte introuvable (404) :
 
-![Postman : compte introuvable](doc/captures/postman-get-account-404.png)
+[![Postman : compte introuvable](doc/captures/postman-get-account-404.png)](doc/captures/postman-get-account-404.png)
 
 ## Limites connues
 
-- **Informations du client absentes :** un compte ne contient que le `customerId`. Le nom et l'email du client seront récupérés auprès de `customer-service` via OpenFeign.
+- **Panne en cascade :** si `customer-service` est arrêté, l'appel Feign échoue et `GET /accounts` renvoie une **500**, alors que les comptes sont disponibles. Un Circuit Breaker (Resilience4j) permettra de gérer cette situation.
+- **Problème N+1 :** `GET /accounts` envoie une requête à `customer-service` par compte, et demande plusieurs fois le même client s'il possède plusieurs comptes.
+- **URL fixe :** l'adresse de `customer-service` est configurée dans `application.properties` ; la découverte de services (Eureka) permettra de la trouver automatiquement.
 - **Pas de création de compte :** le service ne propose que la consultation. La création (`POST /accounts`) nécessite de vérifier l'existence du client auprès de `customer-service`.
 - **Données non persistantes :** H2 étant en mémoire, les comptes et leurs identifiants sont recréés à chaque redémarrage.
 - **Date sans fuseau horaire :** `createdAt` est un `LocalDateTime` ; un `Instant` serait préférable pour un service utilisé dans plusieurs fuseaux horaires.
 - **Format des erreurs :** la réponse 404 est une simple chaîne de caractères, et non un objet JSON structuré.
-- **Version de Spring Boot :** la branche 3.5 n'est plus maintenue gratuitement ; une migration vers Spring Boot 4 est envisageable.
+- **Versions :** Spring Boot 3.5 et Spring Cloud 2025.0 ne sont plus maintenus gratuitement ; une migration vers Spring Boot 4 est envisageable.
 
 ## Auteur
 

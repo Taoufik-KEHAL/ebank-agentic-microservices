@@ -3,6 +3,7 @@ package ma.enset.ebankservice.entity;
 
 import jakarta.persistence.*;
 import lombok.*;
+import ma.enset.ebankservice.model.Customer;
 
 
 import java.math.BigDecimal;
@@ -27,5 +28,7 @@ public class BankAccount {
     @Enumerated(EnumType.STRING)
     private AccountType accountType;
     private Long customerId;
+    @Transient
+    private Customer customer;
 
 }

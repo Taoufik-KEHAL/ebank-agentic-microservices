@@ -227,10 +227,6 @@ Liste des comptes avec `customer-service` arrêté : 200, clients « Non disponi
 
 [![Postman : comptes avec customer-service arrêté](doc/captures/postman-get-accounts-customer-down-200.png)](doc/captures/postman-get-accounts-customer-down-200.png)
 
-Compte orphelin (client 99) : « Client introuvable » :
-
-[![Postman : compte orphelin](doc/captures/postman-get-accounts-orphan-200.png)](doc/captures/postman-get-accounts-orphan-200.png)
-
 Disjoncteur ouvert (OPEN) : appels d'essai en échec et appels refusés (`notPermittedCalls`) :
 
 [![Actuator : disjoncteur ouvert](doc/captures/actuator-circuitbreaker-open.png)](doc/captures/actuator-circuitbreaker-open.png)

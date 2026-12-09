@@ -1,5 +1,6 @@
 package ma.enset.ebankservice.client;
 
+import feign.FeignException;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import ma.enset.ebankservice.model.Customer;
 import org.springframework.cloud.openfeign.FeignClient;
@@ -23,6 +24,13 @@ public interface CustomerRestClient {
         return Customer.builder()
                 .id(id)
                 .name("Non disponible")
+                .build();
+    }
+
+    default Customer getDefaultCustomer(Long id, FeignException.NotFound exception) {
+        return Customer.builder()
+                .id(id)
+                .name("Client introuvable")
                 .build();
     }
 }

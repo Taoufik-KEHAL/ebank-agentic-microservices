@@ -25,7 +25,8 @@ public class DataInitializer {
                 account(1L, AccountType.CURRENT_ACCOUNT, "15000.00"),
                 account(1L, AccountType.SAVING_ACCOUNT, "50000.00"),
                 account(2L, AccountType.CURRENT_ACCOUNT, "8000.00"),
-                account(3L, AccountType.CURRENT_ACCOUNT, "22000.00")
+                account(3L, AccountType.CURRENT_ACCOUNT, "22000.00"),
+                account(99L, AccountType.CURRENT_ACCOUNT, "22000.00")
         ));
     }
 

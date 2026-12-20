@@ -18,7 +18,11 @@ public interface CustomerRestClient {
 
     @GetMapping("/customers/{id}")
     @CircuitBreaker(name="customerService", fallbackMethod = "getDefaultCustomer")
-    Customer findCustomerById(@PathVariable Long id);
+    Customer findCustomerById(@PathVariable("id") Long id);
+
+    @GetMapping("/customers/{id}")
+    @CircuitBreaker(name = "customerService")
+    Customer getCustomerById(@PathVariable("id") Long id);
 
     default Customer getDefaultCustomer(Long id, Exception exception) {
         return Customer.builder()

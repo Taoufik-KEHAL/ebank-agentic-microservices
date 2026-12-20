@@ -1,14 +1,19 @@
 package ma.enset.ebankservice.service;
 
+import feign.FeignException;
 import ma.enset.ebankservice.client.CustomerRestClient;
+import ma.enset.ebankservice.dto.CreateBankAccountRequest;
 import ma.enset.ebankservice.entity.AccountType;
 import ma.enset.ebankservice.entity.BankAccount;
 import ma.enset.ebankservice.exception.BankAccountNotFoundException;
+import ma.enset.ebankservice.exception.CustomerNotFoundException;
+import ma.enset.ebankservice.exception.CustomerServiceUnavailableException;
 import ma.enset.ebankservice.model.Customer;
 import ma.enset.ebankservice.repository.BankAccountRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -20,9 +25,8 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.*;
 
 /**
  * Tests unitaires de BankAccountService, sans Spring, base de données ni appel réseau.
@@ -122,5 +126,62 @@ class BankAccountServiceTest {
                 .hasMessage("Compte introuvable : " + UNKNOWN_ID)
                 .hasFieldOrPropertyWithValue("id", UNKNOWN_ID);
         verifyNoInteractions(customerRestClient);
+    }
+
+    @Test
+    void shouldCreateAccountWhenCustomerExists() {
+        CreateBankAccountRequest request = new CreateBankAccountRequest(
+                1L, new BigDecimal("5000.00"), "MAD", AccountType.CURRENT_ACCOUNT);
+        Customer taoufik = Customer.builder().id(1L).name("Taoufik").build();
+
+        when(customerRestClient.getCustomerById(1L)).thenReturn(taoufik);
+        when(bankAccountRepository.save(any(BankAccount.class))).thenAnswer(invocation -> {
+            BankAccount account = invocation.getArgument(0);
+            account.setId("nouveau-compte");
+            return account;
+        });
+
+        BankAccount created = bankAccountService.createAccount(request);
+
+        ArgumentCaptor<BankAccount> captor = ArgumentCaptor.forClass(BankAccount.class);
+        verify(bankAccountRepository).save(captor.capture());
+        BankAccount saved = captor.getValue();
+
+        assertThat(saved.getCustomerId()).isEqualTo(1L);
+        assertThat(saved.getBalance()).isEqualByComparingTo("5000.00");
+        assertThat(saved.getCurrency()).isEqualTo("MAD");
+        assertThat(saved.getAccountType()).isEqualTo(AccountType.CURRENT_ACCOUNT);
+        assertThat(saved.getCreatedAt()).isNotNull();
+
+        assertThat(created.getId()).isEqualTo("nouveau-compte");
+        assertThat(created.getCustomer().getName()).isEqualTo("Taoufik");
+        verify(customerRestClient, times(1)).getCustomerById(1L);
+    }
+
+    @Test
+    void shouldNotCreateAccountWhenCustomerDoesNotExist() {
+        CreateBankAccountRequest request = new CreateBankAccountRequest(
+                99L, BigDecimal.ZERO, "MAD", AccountType.SAVING_ACCOUNT);
+        when(customerRestClient.getCustomerById(99L)).thenThrow(mock(FeignException.NotFound.class));
+
+        CustomerNotFoundException exception = assertThrows(CustomerNotFoundException.class,
+                () -> bankAccountService.createAccount(request));
+
+        assertThat(exception.getCustomerId()).isEqualTo(99L);
+        verify(bankAccountRepository, never()).save(any());
+    }
+
+    @Test
+    void shouldNotCreateAccountWhenCustomerServiceIsUnavailable() {
+        CreateBankAccountRequest request = new CreateBankAccountRequest(
+                1L, BigDecimal.ZERO, "MAD", AccountType.SAVING_ACCOUNT);
+        RuntimeException cause = new RuntimeException("Connection refused");
+        when(customerRestClient.getCustomerById(1L)).thenThrow(cause);
+
+        CustomerServiceUnavailableException exception = assertThrows(CustomerServiceUnavailableException.class,
+                () -> bankAccountService.createAccount(request));
+
+        assertThat(exception.getCause()).isSameAs(cause);
+        verify(bankAccountRepository, never()).save(any());
     }
 }

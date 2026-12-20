@@ -1,13 +1,16 @@
 package ma.enset.ebankservice.controller;
 
+import ma.enset.ebankservice.dto.CreateBankAccountRequest;
 import ma.enset.ebankservice.entity.AccountType;
 import ma.enset.ebankservice.entity.BankAccount;
 import ma.enset.ebankservice.exception.BankAccountNotFoundException;
+import ma.enset.ebankservice.exception.CustomerServiceUnavailableException;
 import ma.enset.ebankservice.service.BankAccountService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
@@ -15,12 +18,13 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
-
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import ma.enset.ebankservice.exception.CustomerNotFoundException;
 /**
  * Tests de la couche web de BankAccountRestController, avec un service simulé.
  *
@@ -110,6 +114,101 @@ class BankAccountRestControllerTest {
         // When / Then
         mockMvc.perform(get("/accounts/{id}", UNKNOWN_ID))
                 .andExpect(status().isNotFound())
-                .andExpect(content().string("Compte introuvable : " + UNKNOWN_ID));
+                .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.title").value("Compte introuvable"))
+                .andExpect(jsonPath("$.detail").value("Compte introuvable : inconnu-0000"))
+                .andExpect(jsonPath("$.accountId").value("inconnu-0000"));
+    }
+
+    private static final String VALID_REQUEST = """
+        {
+          "customerId": 1,
+          "balance": 5000.00,
+          "currency": "MAD",
+          "accountType": "CURRENT_ACCOUNT"
+        }
+        """;
+
+    @Test
+    void shouldReturn201WithLocationWhenAccountIsCreated() throws Exception {
+        BankAccount created = BankAccount.builder()
+                .id("nouveau-compte")
+                .balance(new BigDecimal("5000.00"))
+                .currency("MAD")
+                .accountType(AccountType.CURRENT_ACCOUNT)
+                .customerId(1L)
+                .build();
+        when(bankAccountService.createAccount(any(CreateBankAccountRequest.class))).thenReturn(created);
+
+        mockMvc.perform(post("/accounts")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(VALID_REQUEST))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("Location", "http://localhost/accounts/nouveau-compte"))
+                .andExpect(jsonPath("$.id").value("nouveau-compte"))
+                .andExpect(jsonPath("$.currency").value("MAD"));
+    }
+
+    @Test
+    void shouldReturn400WithFieldErrorsWhenRequestIsInvalid() throws Exception {
+        String invalidRequest = """
+            {
+              "balance": -10,
+              "currency": "ma"
+            }
+            """;
+
+        mockMvc.perform(post("/accounts")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(invalidRequest))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.title").value("Requête invalide"))
+                .andExpect(jsonPath("$.errors.customerId[0]").value("Le client est obligatoire"))
+                .andExpect(jsonPath("$.errors.balance[0]").value("Le solde initial doit être positif ou nul"))
+                .andExpect(jsonPath("$.errors.currency[0]").value("La devise doit contenir 3 lettres majuscules (ex. : MAD)"))
+                .andExpect(jsonPath("$.errors.accountType[0]").value("Le type de compte est obligatoire"));
+
+        verifyNoInteractions(bankAccountService);
+    }
+
+    @Test
+    void shouldReturn400WhenAccountTypeIsUnknown() throws Exception {
+        String unreadableRequest = VALID_REQUEST.replace("CURRENT_ACCOUNT", "GOLD_ACCOUNT");
+
+        mockMvc.perform(post("/accounts")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(unreadableRequest))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.title").value("Requête invalide"));
+
+        verifyNoInteractions(bankAccountService);
+    }
+
+    @Test
+    void shouldReturn422WhenCustomerDoesNotExist() throws Exception {
+        when(bankAccountService.createAccount(any(CreateBankAccountRequest.class)))
+                .thenThrow(new CustomerNotFoundException(99L));
+
+        mockMvc.perform(post("/accounts")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(VALID_REQUEST))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.title").value("Client introuvable"))
+                .andExpect(jsonPath("$.customerId").value(99));
+    }
+
+    @Test
+    void shouldReturn503WithRetryAfterWhenCustomerServiceIsUnavailable() throws Exception {
+        when(bankAccountService.createAccount(any(CreateBankAccountRequest.class)))
+                .thenThrow(new CustomerServiceUnavailableException(new RuntimeException("Connection refused")));
+
+        mockMvc.perform(post("/accounts")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(VALID_REQUEST))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Retry-After", "10"))
+                .andExpect(jsonPath("$.title").value("Service indisponible"))
+                .andExpect(jsonPath("$.detail").value("Le service client est indisponible, réessayez plus tard"));
     }
 }

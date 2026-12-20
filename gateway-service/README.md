@@ -74,6 +74,16 @@ eureka.instance.prefer-ip-address=true
 
 La Gateway est un client Eureka avant tout pour **lire** l'annuaire (`fetch-registry`) : sans lui, elle ne pourrait pas résoudre `lb://customer-service`, et répondrait 503. Son enregistrement (`register-with-eureka`) la rend visible dans le tableau de bord, mais personne ne l'appelle par son nom : les clients extérieurs utilisent son adresse fixe.
 
+### En-têtes `X-Forwarded-*` et proxys de confiance
+
+```properties
+spring.cloud.gateway.server.webflux.trusted-proxies=127\\.0\\.0\\.1|0:0:0:0:0:0:0:1
+```
+
+En transmettant une requête, la Gateway peut ajouter les en-têtes `X-Forwarded-Host`, `X-Forwarded-Proto` et `X-Forwarded-Port`, qui décrivent la requête d'origine du client. Les services s'en servent pour construire des URL publiques, comme l'en-tête `Location` d'`ebank-service` après une création.
+
+Depuis la correction de la faille CVE-2025-41235, la Gateway n'ajoute ces en-têtes que si la connexion entrante provient d'une adresse déclarée de confiance (expression régulière, d'où les `\\.` pour des points littéraux). En local, Postman se connecte depuis `127.0.0.1` ou `::1` ; en production, on y déclarerait l'adresse du répartiteur de charge placé devant la Gateway. Le service appelé doit lui aussi accepter de lire ces en-têtes (`server.forward-headers-strategy=framework`).
+
 ### Actuator
 
 ```properties
@@ -106,6 +116,7 @@ Attends que `CUSTOMER-SERVICE`, `EBANK-SERVICE` et `GATEWAY-SERVICE` apparaissen
 | GET | http://localhost:9999/customers/{id} | `customer-service` |
 | GET | http://localhost:9999/accounts | `ebank-service` |
 | GET | http://localhost:9999/accounts/{id} | `ebank-service` |
+| POST | http://localhost:9999/accounts | `ebank-service` |
 
 ### Deux 404 différents
 

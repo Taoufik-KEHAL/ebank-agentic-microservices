@@ -12,8 +12,16 @@ class CustomerRestClientFallbackTest {
 
     // Implémentation minimale de l'interface : seule la méthode abstraite
     // findCustomerById doit être fournie, et elle n'est jamais appelée ici.
-    private final CustomerRestClient client = id -> {
-        throw new UnsupportedOperationException("Non utilisé dans ce test");
+    CustomerRestClient client = new CustomerRestClient() {
+        @Override
+        public Customer findCustomerById(Long id) {
+            throw new UnsupportedOperationException("Non utilisé dans ce test");
+        }
+
+        @Override
+        public Customer getCustomerById(Long id) {
+            throw new UnsupportedOperationException("Non utilisé dans ce test");
+        }
     };
 
     @Test

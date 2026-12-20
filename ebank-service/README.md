@@ -6,7 +6,7 @@ Microservice de gestion des comptes bancaires du projet **ebank-agentic-microser
 
 `ebank-service` gère les comptes bancaires : il les stocke et les expose via une API REST.
 Chaque compte appartient à un client géré par `customer-service`. Conformément au principe **Database per Service**, `ebank-service` ne stocke que l'identifiant du client (`customerId`) et n'accède jamais à la base de `customer-service`.
-Les informations du client sont obtenues en interrogeant l'API de `customer-service` avec **OpenFeign**.
+Les informations du client sont obtenues en interrogeant l'API de `customer-service` avec **OpenFeign**. `ebank-service` ne connaît pas l'adresse de `customer-service` : il le trouve **par son nom** dans l'annuaire **Eureka** (`discovery-service`).
 Cet appel est protégé par un **Circuit Breaker Resilience4j** : une panne de `customer-service` n'empêche pas la consultation des comptes.
 
 ## Caractéristiques
@@ -18,7 +18,8 @@ Cet appel est protégé par un **Circuit Breaker Resilience4j** : une panne de `
 | Spring Boot | 3.5.10 |
 | Spring Cloud | 2025.0.3 |
 | Base de données | H2 en mémoire |
-| Service appelé | `customer-service` (propriété `customer-service.url`, par défaut `http://localhost:8056`) |
+| Service appelé | `customer-service`, trouvé par son nom dans Eureka |
+| Annuaire (Eureka) | http://localhost:8761/eureka/ |
 | Tolérance aux pannes | Circuit Breaker Resilience4j `customerService` |
 | Supervision (Actuator) | http://localhost:8057/actuator/health, `/actuator/circuitbreakers`, `/actuator/circuitbreakerevents` |
 | Documentation de l'API | http://localhost:8057/swagger-ui.html |
@@ -75,6 +76,35 @@ Requête HTTP → Controller → Service → Repository → H2
 | `accountType` | `AccountType` (enum) | Valeurs restreintes et vérifiées par le compilateur : `CURRENT_ACCOUNT`, `SAVING_ACCOUNT`. Stocké en texte (`@Enumerated(EnumType.STRING)`), ce qui reste stable si l'ordre des valeurs change. |
 | `customerId` | `Long` | Simple identifiant du client, sans relation JPA : les clients vivent dans la base de `customer-service`. |
 | `customer` | `Customer` (DTO) | Rempli à chaque lecture par un appel Feign à `customer-service`. Annoté `@Transient` : il n'est pas stocké en base. Le DTO est propre à `ebank-service`, pour ne pas dépendre du code de `customer-service`. |
+
+## Découverte de services (Eureka)
+
+`ebank-service` est un **client Eureka** : au démarrage, il s'enregistre dans l'annuaire, puis télécharge régulièrement la liste des services disponibles.
+
+```properties
+eureka.client.service-url.defaultZone=http://localhost:8761/eureka/
+eureka.instance.prefer-ip-address=true
+```
+
+Le client Feign n'a plus d'URL : il désigne le service appelé par son **nom**, identique au `spring.application.name` de `customer-service`.
+
+```java
+@FeignClient(name = "customer-service")
+public interface CustomerRestClient { ... }
+```
+
+À chaque appel :
+
+```text
+CustomerRestClient (Feign)
+  → Spring Cloud LoadBalancer : « instances de customer-service ? » (cache local de l'annuaire Eureka)
+  → choix d'une instance (tourniquet, round-robin)
+  → appel HTTP direct vers cette instance
+```
+
+- **Répartition de charge côté client :** c'est `ebank-service` lui-même qui choisit l'instance ; aucun répartiteur central ne constitue un point de passage unique.
+- **Plusieurs instances :** testé avec deux instances de `customer-service` (ports 8056 et 8156) : les appels se répartissent à tour de rôle entre les deux.
+- **Arrêt d'une instance :** pendant quelques secondes, l'instance arrêtée reste dans les caches (annuaire et LoadBalancer) ; les appels qui lui sont envoyés échouent, et le **fallback** du Circuit Breaker renvoie « Non disponible ». Une fois les caches rafraîchis, tous les appels repartent vers l'instance restante.
 
 ## Tolérance aux pannes (Resilience4j)
 
@@ -166,15 +196,16 @@ Comme pour `customer-service`, l'initialisation est placée dans une classe `@Co
 
 ## Lancer le service
 
-`customer-service` doit être démarré pour que les comptes contiennent les informations de leurs clients ; sinon, les comptes restent consultables avec un client « Non disponible ». Depuis la racine du projet :
+Démarre les services dans cet ordre, chacun dans un terminal séparé, depuis la racine du projet :
 
 ```bash
 ./mvnw clean package
+java -jar discovery-service/target/discovery-service-0.0.1-SNAPSHOT.jar
 java -jar customer-service/target/customer-service-0.0.1-SNAPSHOT.jar
 java -jar ebank-service/target/ebank-service-0.0.1-SNAPSHOT.jar
 ```
 
-Le service est ensuite disponible sur http://localhost:8057.
+Le service est ensuite disponible sur http://localhost:8057. Attends que `CUSTOMER-SERVICE` et `EBANK-SERVICE` apparaissent dans le tableau de bord d'Eureka (http://localhost:8761) : l'enregistrement et la mise à jour des caches peuvent prendre jusqu'à une minute. Si `customer-service` n'est pas encore visible, les comptes restent consultables avec un client « Non disponible ».
 
 ## Tests
 
@@ -189,9 +220,20 @@ Le service est ensuite disponible sur http://localhost:8057.
 | `BankAccountRepositoryTest` | Intégration (`@DataJpaTest`) | Le mapping JPA : génération de l'UUID, stockage de l'enum en texte, précision du solde. Le cache de premier niveau est vidé (`flush()` puis `clear()`) pour forcer une vraie relecture en base. |
 | `BankAccountServiceTest` | Unitaire (Mockito) | La logique métier avec un client Feign simulé : chaque compte reçoit son client, `customer-service` n'est pas appelé pour un compte introuvable, et `BankAccountNotFoundException` porte l'identifiant demandé |
 | `BankAccountRestControllerTest` | Tranche web (`@WebMvcTest`) | Les URL, les codes HTTP, le JSON renvoyé et la réponse 404 |
-| `EbankServiceApplicationTests` | Intégration (`@SpringBootTest`) | Le démarrage complet du contexte Spring |
+| `EbankServiceApplicationTests` | Intégration (`@SpringBootTest`) | Le démarrage complet du contexte Spring, sans contacter Eureka (`eureka.client.enabled=false`) |
 | `CustomerRestClientFallbackTest` | Unitaire | Le contenu des deux fallbacks : identifiant conservé, nom attendu, aucun email inventé |
-| `CustomerRestClientCircuitBreakerIT` | Intégration (`@SpringBootTest` + WireMock) | Le comportement réel face à un faux `customer-service` : client renvoyé (200), « Client introuvable » sans échec compté (404), « Non disponible » avec échec compté (500), ouverture du disjoncteur après 5 échecs et arrêt des appels |
+| `CustomerRestClientCircuitBreakerIT` | Intégration (`@SpringBootTest` + WireMock + annuaire simulé) | Le comportement réel, via Feign et le LoadBalancer, face à un faux `customer-service` : client renvoyé (200), « Client introuvable » sans échec compté (404), « Non disponible » avec échec compté (500), ouverture du disjoncteur après 5 échecs et arrêt des appels |
+
+**Isolation vis-à-vis d'Eureka :** aucun test ne dépend d'un vrai serveur Eureka. Le client Eureka est désactivé (`eureka.client.enabled=false`), et le test d'intégration déclare une seule instance de `customer-service`, pointant vers WireMock, grâce au **`SimpleDiscoveryClient`** de Spring Cloud :
+
+```java
+@SpringBootTest(properties = {
+        "eureka.client.enabled=false",
+        "spring.cloud.discovery.client.simple.instances.customer-service[0].uri=http://localhost:${wiremock.server.port}"
+})
+```
+
+Feign et le LoadBalancer fonctionnent donc comme en production ; seul l'annuaire est simulé. Sans cette isolation, les tests contacteraient l'Eureka et le `customer-service` éventuellement démarrés sur la machine, et pourraient réussir par hasard.
 
 Les tests unitaires (`*Test`) sont exécutés par Surefire, les tests d'intégration (`*IT`) par Failsafe ; les deux s'exécutent avec `./mvnw verify`, en local comme dans la CI.
 
@@ -240,7 +282,8 @@ Disjoncteur en phase d'essai (HALF_OPEN), 10 secondes après l'ouverture :
 - **Santé globale et disjoncteur :** lorsque le disjoncteur est ouvert, `/actuator/health` peut signaler `ebank-service` comme dégradé alors qu'il fonctionne grâce au fallback ; un orchestrateur pourrait le redémarrer à tort (option `allow-health-indicator-to-fail` à étudier).
 - **Délais d'expiration :** les timeouts de Feign ne sont pas configurés ; un `customer-service` lent fait attendre les premiers appels avant l'ouverture du disjoncteur (TimeLimiter ou timeouts Feign à ajouter).
 - **Problème N+1 :** `GET /accounts` envoie une requête à `customer-service` par compte, et demande plusieurs fois le même client s'il possède plusieurs comptes.
-- **URL fixe :** l'adresse de `customer-service` est configurée dans `application.properties` ; la découverte de services (Eureka) permettra de la trouver automatiquement.
+- **Fenêtre après l'arrêt d'une instance :** une instance arrêtée reste quelques secondes dans les caches ; les appels qui lui sont envoyés échouent et renvoient « Non disponible ». Les nouvelles tentatives du LoadBalancer (*retry*) permettraient de rejouer l'appel sur une autre instance.
+- **Circuit Breaker partagé :** le disjoncteur `customerService` protège l'ensemble des instances, et non chacune. La panne d'une seule instance peut l'ouvrir, et renvoyer « Non disponible » pendant 10 secondes alors qu'une autre instance fonctionne.
 - **Pas de création de compte :** le service ne propose que la consultation. La création (`POST /accounts`) nécessite de vérifier l'existence du client auprès de `customer-service`.
 - **Données non persistantes :** H2 étant en mémoire, les comptes et leurs identifiants sont recréés à chaque redémarrage.
 - **Date sans fuseau horaire :** `createdAt` est un `LocalDateTime` ; un `Instant` serait préférable pour un service utilisé dans plusieurs fuseaux horaires.

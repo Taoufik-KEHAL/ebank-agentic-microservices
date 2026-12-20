@@ -20,7 +20,10 @@ import static com.github.tomakehurst.wiremock.client.WireMock.verify;
 import static org.assertj.core.api.Assertions.assertThat;
 
 
-@SpringBootTest(properties = "customer-service.url=http://localhost:${wiremock.server.port}")
+@SpringBootTest(properties = {
+        "eureka.client.enabled=false",
+        "spring.cloud.discovery.client.simple.instances.customer-service[0].uri=http://localhost:${wiremock.server.port}"
+})
 @AutoConfigureWireMock(port = 0)
 class CustomerRestClientCircuitBreakerIT {
 

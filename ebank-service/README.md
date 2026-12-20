@@ -4,7 +4,7 @@ Microservice de gestion des comptes bancaires du projet **ebank-agentic-microser
 
 ## Rôle
 
-`ebank-service` gère les comptes bancaires : il les stocke et les expose via une API REST.
+`ebank-service` gère les comptes bancaires : il les stocke, les expose via une API REST, et permet d'en créer de nouveaux pour un client existant.
 Chaque compte appartient à un client géré par `customer-service`. Conformément au principe **Database per Service**, `ebank-service` ne stocke que l'identifiant du client (`customerId`) et n'accède jamais à la base de `customer-service`.
 Les informations du client sont obtenues en interrogeant l'API de `customer-service` avec **OpenFeign**. `ebank-service` ne connaît pas l'adresse de `customer-service` : il le trouve **par son nom** dans l'annuaire **Eureka** (`discovery-service`).
 Cet appel est protégé par un **Circuit Breaker Resilience4j** : une panne de `customer-service` n'empêche pas la consultation des comptes.
@@ -21,6 +21,8 @@ Cet appel est protégé par un **Circuit Breaker Resilience4j** : une panne de `
 | Service appelé | `customer-service`, trouvé par son nom dans Eureka |
 | Annuaire (Eureka) | http://localhost:8761/eureka/ |
 | Tolérance aux pannes | Circuit Breaker Resilience4j `customerService` |
+| Validation | Bean Validation (`spring-boot-starter-validation`) |
+| Format des erreurs | Problem Details (RFC 9457), `application/problem+json` |
 | Supervision (Actuator) | http://localhost:8057/actuator/health, `/actuator/circuitbreakers`, `/actuator/circuitbreakerevents` |
 | Documentation de l'API | http://localhost:8057/swagger-ui.html |
 | Description OpenAPI (JSON) | http://localhost:8057/v3/api-docs |
@@ -33,18 +35,20 @@ Le service suit une architecture en couches, où chaque couche n'appelle que la 
 Requête HTTP → Controller → Service → Repository → H2
                                └────→ Circuit Breaker → CustomerRestClient (Feign) → customer-service
                                              │
-                                             └── échec ou disjoncteur ouvert → fallback
+                                             ├── lecture : échec ou disjoncteur ouvert → fallback
+                                             └── création : pas de fallback, l'erreur remonte → 422 ou 503
 ```
 
 | Package | Contenu | Rôle |
 |---|---|---|
 | `entity` | `BankAccount`, `AccountType` | Entité JPA et type de compte |
 | `model` | `Customer` | DTO d'un client reçu de `customer-service` (pas une entité) |
+| `dto` | `CreateBankAccountRequest` | DTO de la requête de création, avec ses règles de validation |
 | `repository` | `BankAccountRepository` | Accès aux données (Spring Data JPA) |
-| `client` | `CustomerRestClient` | Client OpenFeign vers `customer-service`, protégé par un Circuit Breaker, avec ses deux fallbacks |
-| `service` | `BankAccountService` | Logique métier, dont l'ajout du client à chaque compte |
+| `client` | `CustomerRestClient` | Client OpenFeign vers `customer-service`, protégé par un Circuit Breaker : `findCustomerById` (lecture, avec fallbacks) et `getCustomerById` (création, sans fallback) |
+| `service` | `BankAccountService` | Logique métier : ajout du client à chaque compte, création d'un compte après vérification du client |
 | `controller` | `BankAccountRestController` | Endpoints REST |
-| `exception` | `BankAccountNotFoundException`, `GlobalExceptionHandler` | Erreurs métier et traduction en codes HTTP |
+| `exception` | `BankAccountNotFoundException`, `CustomerNotFoundException`, `CustomerServiceUnavailableException`, `GlobalExceptionHandler` | Erreurs métier et traduction en réponses Problem Details |
 | `config` | `DataInitializer`, `FeignConfig` | Données initiales au démarrage et activation des clients Feign |
 
 ## Modèle de données
@@ -164,17 +168,96 @@ Seuls ces endpoints sont exposés, selon le principe du moindre privilège.
 |---|---|---|
 | `GET` | `/accounts` | **200** : liste des comptes avec leurs clients (`[]` si aucun compte), y compris si `customer-service` est indisponible |
 | `GET` | `/accounts/{id}` | **200** : le compte demandé, avec son client |
-| `GET` | `/accounts/{id}` | **404** : `Compte introuvable : {id}` si le compte n'existe pas |
+| `GET` | `/accounts/{id}` | **404** : compte introuvable |
+| `POST` | `/accounts` | **201** : compte créé, en-tête `Location` vers le nouveau compte |
+| `POST` | `/accounts` | **400** : requête invalide (champ manquant, solde négatif, devise mal formée, type inconnu) |
+| `POST` | `/accounts` | **422** : le client n'existe pas |
+| `POST` | `/accounts` | **503** : `customer-service` indisponible, avec l'en-tête `Retry-After: 10` |
 
-### Gestion des erreurs
+## Création de compte
 
-Un compte introuvable est une **erreur métier**, pas une panne du serveur :
+```http
+POST /accounts
+Content-Type: application/json
 
-1. le service lève une `BankAccountNotFoundException`, qui conserve l'identifiant demandé ;
-2. le `GlobalExceptionHandler` (`@RestControllerAdvice`) l'intercepte ;
-3. il renvoie une réponse **404** avec le message de l'exception.
+{
+  "customerId": 1,
+  "balance": 5000.00,
+  "currency": "MAD",
+  "accountType": "SAVING_ACCOUNT"
+}
+```
 
-Dans ce cas, `customer-service` n'est pas contacté.
+### Un DTO, et non l'entité
+
+La requête est reçue dans un `record` `CreateBankAccountRequest`, et non dans l'entité `BankAccount` :
+- l'**identifiant** (UUID) et la **date de création** sont produits par le service. Si le client pouvait les fournir, il pourrait choisir l'identifiant d'un compte existant et l'écraser, ou antidater un compte : c'est l'**affectation de masse** (*mass assignment*) ;
+- un `record` est immuable et convient à un objet de transport ; il ne pourrait pas être une entité JPA, qui exige un constructeur sans argument, des champs modifiables et une classe non finale.
+
+### Validation
+
+| Champ | Règles |
+|---|---|
+| `customerId` | `@NotNull` |
+| `balance` | `@NotNull`, `@PositiveOrZero` |
+| `currency` | `@NotBlank`, `@Pattern(regexp = "[A-Z]{3}")` |
+| `accountType` | `@NotNull` |
+
+`@Valid` déclenche la validation **avant** l'exécution du contrôleur : une requête invalide n'atteint jamais le service. En Bean Validation, la plupart des contraintes (`@PositiveOrZero`, `@Pattern`…) considèrent `null` comme valide : chaque champ obligatoire porte donc aussi `@NotNull` ou `@NotBlank`.
+
+### Vérification du client, sans fallback
+
+Avant toute écriture, le service vérifie le client avec `getCustomerById`, une méthode Feign protégée par le même Circuit Breaker, mais **sans fallback**. Pour une lecture, afficher « Non disponible » est acceptable ; pour une écriture, le service doit **savoir** si le client existe, et non le deviner :
+
+| Réponse de `customer-service` | Exception reçue | Traduite en | Réponse |
+|---|---|---|---|
+| 200 | aucune | compte créé | **201** |
+| 404 | `FeignException.NotFound` (ignorée par le disjoncteur) | `CustomerNotFoundException` | **422** |
+| 5xx, connexion refusée, disjoncteur ouvert | toute autre `RuntimeException` | `CustomerServiceUnavailableException`, avec la cause d'origine | **503** |
+
+- **Aucun compte n'est enregistré** si la vérification échoue : l'exception interrompt la méthode avant le `save()`.
+- **422 et non 404 :** l'URL `/accounts` existe ; c'est une donnée du corps qui désigne un client inexistant.
+- **503 et non 500 :** le service n'a pas de bug ; il refuse volontairement une création qu'il ne peut pas vérifier. La situation est temporaire, et `Retry-After: 10` correspond à la durée d'ouverture du disjoncteur.
+- **La cause est conservée :** `CustomerServiceUnavailableException` transmet l'exception d'origine. Le client de l'API ne voit qu'un message simple, mais les journaux affichent toute la chaîne (`Caused by: RetryableException: Connection refused`), indispensable au diagnostic.
+- **Une seule écriture :** `save()` est déjà transactionnel ; `@Transactional` deviendrait nécessaire si la création enregistrait plusieurs lignes, par exemple un dépôt initial.
+
+### En-tête `Location` derrière la Gateway
+
+L'URL du nouveau compte est construite à partir de la requête reçue (`ServletUriComponentsBuilder.fromCurrentRequest()`). Derrière la Gateway, cette requête est celle de la Gateway : sans configuration, `Location` contiendrait l'adresse interne de l'instance (`http://192.168.x.x:8057/...`).
+
+Deux réglages forment une chaîne de confiance :
+
+| Composant | Propriété | Rôle |
+|---|---|---|
+| `gateway-service` | `spring.cloud.gateway.server.webflux.trusted-proxies` | Fait confiance à la connexion entrante et ajoute les en-têtes `X-Forwarded-*` |
+| `ebank-service` | `server.forward-headers-strategy=framework` | Lit ces en-têtes et reconstruit l'URL d'origine |
+
+`Location` vaut alors `http://localhost:9999/accounts/{id}`. Ces en-têtes ne sont fiables que s'ils viennent d'un proxy de confiance : c'est une raison de plus pour ne pas exposer `ebank-service` directement.
+
+## Gestion des erreurs
+
+Toutes les erreurs sont renvoyées au format **Problem Details** (RFC 9457), avec le type de contenu `application/problem+json` :
+
+```json
+{
+  "type": "about:blank",
+  "title": "Client introuvable",
+  "status": 422,
+  "detail": "Client introuvable : 99",
+  "instance": "/accounts",
+  "customerId": 99
+}
+```
+
+| Exception | Code | `title` | Propriétés ajoutées |
+|---|---|---|---|
+| `BankAccountNotFoundException` | 404 | Compte introuvable | `accountId` |
+| `MethodArgumentNotValidException` | 400 | Requête invalide | `errors` : messages regroupés par champ |
+| `HttpMessageNotReadableException` | 400 | Requête invalide | aucune (le message de Jackson n'est pas exposé) |
+| `CustomerNotFoundException` | 422 | Client introuvable | `customerId` |
+| `CustomerServiceUnavailableException` | 503 | Service indisponible | en-tête `Retry-After: 10` |
+
+Le `GlobalExceptionHandler` (`@RestControllerAdvice`) effectue cette traduction en un seul endroit. Un compte introuvable reste une erreur métier : `customer-service` n'est pas contacté.
 
 ## Données initiales
 
@@ -218,11 +301,12 @@ Le service est ensuite disponible sur http://localhost:8057. Attends que `CUSTOM
 | Classe de test | Type | Ce qu'elle vérifie |
 |---|---|---|
 | `BankAccountRepositoryTest` | Intégration (`@DataJpaTest`) | Le mapping JPA : génération de l'UUID, stockage de l'enum en texte, précision du solde. Le cache de premier niveau est vidé (`flush()` puis `clear()`) pour forcer une vraie relecture en base. |
-| `BankAccountServiceTest` | Unitaire (Mockito) | La logique métier avec un client Feign simulé : chaque compte reçoit son client, `customer-service` n'est pas appelé pour un compte introuvable, et `BankAccountNotFoundException` porte l'identifiant demandé |
-| `BankAccountRestControllerTest` | Tranche web (`@WebMvcTest`) | Les URL, les codes HTTP, le JSON renvoyé et la réponse 404 |
+| `BankAccountServiceTest` | Unitaire (Mockito) | La logique métier avec un client Feign simulé : chaque compte reçoit son client, `customer-service` n'est pas appelé pour un compte introuvable ; création à partir du DTO (`ArgumentCaptor`), et aucun `save()` si le client est inexistant ou indisponible, avec la cause conservée |
+| `BankAccountRestControllerTest` | Tranche web (`@WebMvcTest`) | Les URL, les codes HTTP et le JSON renvoyé ; 404, 201 avec `Location`, 400 avec les messages de chaque champ, 400 pour un type inconnu, 422 et 503 avec `Retry-After`, au format Problem Details ; le service n'est jamais appelé pour une requête invalide |
 | `EbankServiceApplicationTests` | Intégration (`@SpringBootTest`) | Le démarrage complet du contexte Spring, sans contacter Eureka (`eureka.client.enabled=false`) |
-| `CustomerRestClientFallbackTest` | Unitaire | Le contenu des deux fallbacks : identifiant conservé, nom attendu, aucun email inventé |
+| `CustomerRestClientFallbackTest` | Unitaire | Le contenu des deux fallbacks : identifiant conservé, nom attendu, aucun email inventé. L'interface ayant deux méthodes abstraites, le faux client est une classe anonyme et non une lambda |
 | `CustomerRestClientCircuitBreakerIT` | Intégration (`@SpringBootTest` + WireMock + annuaire simulé) | Le comportement réel, via Feign et le LoadBalancer, face à un faux `customer-service` : client renvoyé (200), « Client introuvable » sans échec compté (404), « Non disponible » avec échec compté (500), ouverture du disjoncteur après 5 échecs et arrêt des appels |
+| `BankAccountCreationIT` | Intégration (`@SpringBootTest` + MockMvc + WireMock + annuaire simulé) | La création réelle, de la requête HTTP jusqu'à H2 : 201 et un compte de plus en base ; 422 sans compte créé ni échec compté par le disjoncteur ; 503 sans compte créé ; après 5 échecs, disjoncteur ouvert et 503 sans appel à `customer-service` |
 
 **Isolation vis-à-vis d'Eureka :** aucun test ne dépend d'un vrai serveur Eureka. Le client Eureka est désactivé (`eureka.client.enabled=false`), et le test d'intégration déclare une seule instance de `customer-service`, pointant vers WireMock, grâce au **`SimpleDiscoveryClient`** de Spring Cloud :
 
@@ -263,6 +347,24 @@ Compte introuvable (404) :
 
 [![Postman : compte introuvable](doc/captures/postman-get-account-404.png)](doc/captures/postman-get-account-404.png)
 
+#### Création de compte, via la Gateway
+
+Compte créé (201), avec l'en-tête `Location` pointant vers la Gateway :
+
+[![Postman : compte créé](doc/captures/postman-post-account-201.png)](doc/captures/postman-post-account-201.png)
+
+Requête invalide (400), avec les messages de chaque champ :
+
+[![Postman : requête invalide](doc/captures/postman-post-account-400.png)](doc/captures/postman-post-account-400.png)
+
+Client inexistant (422) :
+
+[![Postman : client inexistant](doc/captures/postman-post-account-422.png)](doc/captures/postman-post-account-422.png)
+
+`customer-service` arrêté (503), avec l'en-tête `Retry-After` :
+
+[![Postman : service client indisponible](doc/captures/postman-post-account-503.png)](doc/captures/postman-post-account-503.png)
+
 #### Circuit Breaker
 
 Liste des comptes avec `customer-service` arrêté : 200, clients « Non disponible » :
@@ -284,10 +386,11 @@ Disjoncteur en phase d'essai (HALF_OPEN), 10 secondes après l'ouverture :
 - **Problème N+1 :** `GET /accounts` envoie une requête à `customer-service` par compte, et demande plusieurs fois le même client s'il possède plusieurs comptes.
 - **Fenêtre après l'arrêt d'une instance :** une instance arrêtée reste quelques secondes dans les caches ; les appels qui lui sont envoyés échouent et renvoient « Non disponible ». Les nouvelles tentatives du LoadBalancer (*retry*) permettraient de rejouer l'appel sur une autre instance.
 - **Circuit Breaker partagé :** le disjoncteur `customerService` protège l'ensemble des instances, et non chacune. La panne d'une seule instance peut l'ouvrir, et renvoyer « Non disponible » pendant 10 secondes alors qu'une autre instance fonctionne.
-- **Pas de création de compte :** le service ne propose que la consultation. La création (`POST /accounts`) nécessite de vérifier l'existence du client auprès de `customer-service`.
+- **Pas d'idempotence :** si la réponse à un `POST` se perd et que le client réessaie, un deuxième compte est créé. Une clé d'idempotence (en-tête `Idempotency-Key`) permettrait de reconnaître une requête déjà traitée.
+- **Disjoncteur commun aux lectures et aux créations :** les échecs des deux méthodes Feign s'additionnent ; des lectures en échec peuvent bloquer les créations, et inversement.
+- **Opérations limitées :** ni modification, ni suppression, ni opérations de débit et de crédit.
 - **Données non persistantes :** H2 étant en mémoire, les comptes et leurs identifiants sont recréés à chaque redémarrage.
 - **Date sans fuseau horaire :** `createdAt` est un `LocalDateTime` ; un `Instant` serait préférable pour un service utilisé dans plusieurs fuseaux horaires.
-- **Format des erreurs :** la réponse 404 est une simple chaîne de caractères, et non un objet JSON structuré.
 - **Versions :** Spring Boot 3.5 et Spring Cloud 2025.0 ne sont plus maintenus gratuitement ; une migration vers Spring Boot 4 est envisageable.
 
 ## Auteur

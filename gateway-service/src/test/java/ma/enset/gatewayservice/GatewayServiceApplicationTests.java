@@ -1,4 +1,4 @@
-package ma.enset.gateway_service;
+package ma.enset.gatewayservice;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;

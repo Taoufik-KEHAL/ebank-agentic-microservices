@@ -1,4 +1,4 @@
-package ma.enset.gateway_service;
+package ma.enset.gatewayservice;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;

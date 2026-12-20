@@ -11,5 +11,6 @@
     <modules>
         <module>customer-service</module>
         <module>ebank-service</module>
+        <module>discovery-service</module>
     </modules>
 </project>

@@ -1,14 +1,16 @@
 package ma.enset.ebankservice.controller;
 
 
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import ma.enset.ebankservice.dto.CreateBankAccountRequest;
 import ma.enset.ebankservice.entity.BankAccount;
 import ma.enset.ebankservice.service.BankAccountService;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
+import java.net.URI;
 import java.util.List;
 
 /**
@@ -32,4 +34,17 @@ public class BankAccountRestController {
 
         return bankAccountService.getAccountById(id);
     }
+
+    @PostMapping
+    public ResponseEntity<BankAccount> createAccount(@Valid @RequestBody CreateBankAccountRequest request) {
+        BankAccount account = bankAccountService.createAccount(request);
+
+        URI location = ServletUriComponentsBuilder.fromCurrentRequest()
+                .path("/{id}")
+                .buildAndExpand(account.getId())
+                .toUri();
+
+        return ResponseEntity.created(location).body(account);
+    }
+
 }

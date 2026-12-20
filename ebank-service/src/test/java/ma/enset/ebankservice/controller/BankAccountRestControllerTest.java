@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
@@ -110,6 +111,9 @@ class BankAccountRestControllerTest {
         // When / Then
         mockMvc.perform(get("/accounts/{id}", UNKNOWN_ID))
                 .andExpect(status().isNotFound())
-                .andExpect(content().string("Compte introuvable : " + UNKNOWN_ID));
+                .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.title").value("Compte introuvable"))
+                .andExpect(jsonPath("$.detail").value("Compte introuvable : inconnu-0000"))
+                .andExpect(jsonPath("$.accountId").value("inconnu-0000"));
     }
 }

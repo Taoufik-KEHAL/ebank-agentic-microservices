@@ -13,7 +13,7 @@ import org.springframework.web.bind.annotation.PathVariable;
  *
  * @author Taoufik KEHAL
  */
-@FeignClient(name = "customer-service", url = "${customer-service.url}")
+@FeignClient(name = "customer-service")
 public interface CustomerRestClient {
 
     @GetMapping("/customers/{id}")
